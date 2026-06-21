@@ -65,14 +65,27 @@ def chat(
     """
     budget.check()
 
+    # Qwen3 "thinking" mode burns the token budget on hidden reasoning before any
+    # content — bad for fast, structured agentic calls. The /no_think token disables
+    # it per-turn. We append it to the last user message (without mutating the caller's).
+    if "qwen3" in config.MODEL_NAME.lower():
+        messages = [dict(m) for m in messages]
+        for m in reversed(messages):
+            if m.get("role") == "user":
+                m["content"] = (m.get("content", "").rstrip() + " /no_think").strip()
+                break
+
     payload = {
         "model": config.MODEL_NAME,
         "messages": messages,
         "temperature": temperature,
         "max_tokens": max_tokens,
-        "reasoning_effort": reasoning_effort or config.REASONING_EFFORT,
         "stream": False,
     }
+    # reasoning_effort is gpt-oss-specific; only send it for those models so other
+    # models (Qwen, Mistral, …) aren't tripped up by an unknown parameter.
+    if "gpt-oss" in config.MODEL_NAME.lower():
+        payload["reasoning_effort"] = reasoning_effort or config.REASONING_EFFORT
     t0 = time.perf_counter()
     resp = requests.post(
         config.LM_STUDIO_URL, json=payload, timeout=config.TIMEOUT_SECONDS

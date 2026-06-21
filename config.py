@@ -29,7 +29,7 @@ _load_dotenv()
 # CONFIGURATION
 # ==========================================
 LM_STUDIO_URL = "http://localhost:1234/v1/chat/completions"
-MODEL_NAME = "gpt-oss-20b-turboquant-mlx"
+MODEL_NAME = "qwen3-14b-mlx"
 
 TIMEOUT_SECONDS = 200
 

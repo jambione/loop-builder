@@ -83,14 +83,19 @@ def _plan(spec: LoopSpec, state: dict) -> Plan:
     raw = llm.system_user(
         _sys(spec, "planner"),
         f"Topic: {spec.topic}\nProduce a short plan as JSON: "
-        '{"steps": [..], "success_criteria": ".."}. JSON only.',
+        '{"steps": [..], "success_criteria": "..", "deliverable": "<one output filename>"}.\n'
+        'Each step should be ONE section to write into the single deliverable file '
+        '(e.g. a .md report). "deliverable" is that file\'s name. JSON only.',
         temperature=comp.temperature,
     )
     try:
-        return parse_json(raw, Plan)
+        plan = parse_json(raw, Plan)
     except Exception:
-        return Plan(steps=["investigate", "produce result", "verify"],
+        plan = Plan(steps=["draft the result", "fill in details", "review"],
                     success_criteria="result addresses the topic")
+    if not plan.deliverable:
+        plan.deliverable = "report.md"
+    return plan
 
 
 @logs.context(phase="loop", component="worker")
@@ -103,14 +108,34 @@ def _work(spec: LoopSpec, state: dict, tools: dict, guard: Guardrails) -> str:
         f"- {name}: {TOOL_DOCS.get(name, '')}" for name in sorted(guard.allowlist)
     )
     recent = "\n".join(state["notes"][-3:]) or "(none yet)"
-    nudge = ("\nFor any real-world fact (prices, hours, schedules, addresses), use "
-             "web_search first and cite the source URL — do not invent it.\n"
+    nudge = ("For any real-world fact (prices, hours, schedules, addresses), use "
+             "web_search first and include the source URL — do not invent it.\n"
              if "web_search" in guard.allowlist else "")
+    deliverable = state.get("deliverable") or "report.md"
+    started = state.get("deliverable_started")
+    file_rule = (
+        f"append_file to add the CURRENT step's full section to {deliverable}"
+        if started else
+        f"write_file ONCE to create {deliverable} with a title and the first section"
+    )
     raw = llm.system_user(
         _sys(spec, "worker"),
-        f"Topic: {spec.topic}\nCurrent step: {next_step}\n\n"
-        f"Tools you may call (allowlist):\n{tool_help}\n{nudge}\n"
-        f"Recent observations:\n{recent}\n\n"
+        f"Topic: {spec.topic}\n"
+        f"THE DELIVERABLE IS ONE FILE: {deliverable}. Building that file IS the job.\n"
+        f"Current step (one section): {next_step}\n\n"
+        f"Tools you may call (allowlist):\n{tool_help}\n\n"
+        f"Rules:\n"
+        f"- This turn: {file_rule}.\n"
+        f"- Write the ACTUAL content (headings, specifics, tables) — never category "
+        f"lists, placeholders, or notes-to-self.\n"
+        f"- Be SPECIFIC: name real places/options and give concrete numbers. For any "
+        f"cost, give a price in USD (convert from local currency) — e.g. "
+        f"'Hotel Danieli, Venice — ~$320/night [source]', not 'mid-range hotel'.\n"
+        f"- When money is involved, include a breakdown (flights, hotels, food, "
+        f"entertainment) and a total, all in USD.\n"
+        f"- Do NOT create any other file. Only {deliverable}.\n"
+        f"- {nudge}"
+        f"\nRecent observations:\n{recent}\n\n"
         'Take ONE action. Respond with JSON only: '
         '{"thought": "..", "tool": "<one tool name>", "args": <string or object>}.',
         temperature=comp.temperature,
@@ -128,6 +153,8 @@ def _work(spec: LoopSpec, state: dict, tools: dict, guard: Guardrails) -> str:
     # on errored/blocked calls; let the worker retry the same step.
     if not str(obs).startswith(("ERROR", "BLOCKED")):
         state["done"].append(next_step)
+        if action.tool in ("write_file", "append_file"):
+            state["deliverable_started"] = True
     return obs
 
 
@@ -182,11 +209,13 @@ def _verify(spec: LoopSpec, state: dict, toolset: Toolset) -> "Verdict":
     )
     user = (
         f"Topic: {spec.topic}\n"
+        f"Deliverable file (must exist and be complete): {state.get('deliverable') or '(unnamed)'}\n"
         f"Success criterion (the contract): {state.get('success_criteria') or '(none stated)'}\n"
         f"Plan steps: {state['plan']}\n"
         f"Steps the worker marked done: {state['done']}\n\n"
         f"EVIDENCE:\n{evidence}\n\n"
-        "Is the success criterion demonstrably met? JSON only."
+        "Is the deliverable present AND does its content satisfy every part of the "
+        "success criterion? JSON only."
     )
     raw = llm.system_user(
         system, user, temperature=0.0, reasoning_effort=config.VERIFIER_REASONING,
@@ -252,7 +281,8 @@ def smoke_test(spec: LoopSpec, toolset: Toolset | None = None) -> dict:
     """Run the assembled loop for a few turns against a real Toolset."""
     state = {
         "plan": [], "done": [], "notes": [], "finished": False, "verified": False,
-        "summary": "", "critic_checked": False, "success_criteria": "", "transcript": [],
+        "summary": "", "critic_checked": False, "success_criteria": "",
+        "deliverable": "", "deliverable_started": False, "transcript": [],
     }
     toolset = toolset or Toolset()
     tools = toolset.registry()
@@ -304,7 +334,9 @@ def smoke_test(spec: LoopSpec, toolset: Toolset | None = None) -> dict:
             plan = _plan(spec, state)
             state["plan"] = plan.steps
             state["success_criteria"] = plan.success_criteria
-            detail = f"{len(plan.steps)} steps; goal: {plan.success_criteria[:80]}"
+            state["deliverable"] = plan.deliverable
+            detail = (f"{len(plan.steps)} steps -> {plan.deliverable}; "
+                      f"goal: {plan.success_criteria[:60]}")
             state["transcript"].append(f"  planner: {detail}")
         elif route == "critic":
             verdict = _criticize(spec, state)

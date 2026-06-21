@@ -46,6 +46,7 @@ class RunCritique(BaseModel):
 class Plan(BaseModel):
     steps: list[str] = Field(default_factory=list)
     success_criteria: str = ""
+    deliverable: str = ""          # the single output file the loop must produce
 
 
 class Verdict(BaseModel):
