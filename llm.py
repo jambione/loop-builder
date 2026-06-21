@@ -65,10 +65,13 @@ def chat(
     """
     budget.check()
 
-    # Qwen3 "thinking" mode burns the token budget on hidden reasoning before any
-    # content — bad for fast, structured agentic calls. The /no_think token disables
-    # it per-turn. We append it to the last user message (without mutating the caller's).
-    if "qwen3" in config.MODEL_NAME.lower():
+    # Thinking-capable Qwen3 models burn the token budget on hidden reasoning before any
+    # content — bad for fast, structured agentic calls. The /no_think token disables it
+    # per-turn. But the *Instruct* variants (e.g. ...-2507) have no thinking mode and
+    # treat /no_think as literal text, corrupting the prompt — so skip those.
+    _name = config.MODEL_NAME.lower()
+    _thinks = "qwen3" in _name and ("2507" not in _name or "thinking" in _name)
+    if _thinks:
         messages = [dict(m) for m in messages]
         for m in reversed(messages):
             if m.get("role") == "user":
@@ -91,6 +94,14 @@ def chat(
         config.LM_STUDIO_URL, json=payload, timeout=config.TIMEOUT_SECONDS
     )
     latency_ms = (time.perf_counter() - t0) * 1000
+    # 400 from LM Studio usually means prompt+max_tokens exceeded the KV cache budget.
+    # Retry once with a smaller output cap before giving up.
+    if resp.status_code == 400 and payload.get("max_tokens", 0) > 512:
+        payload["max_tokens"] = max(512, payload["max_tokens"] // 2)
+        resp = requests.post(
+            config.LM_STUDIO_URL, json=payload, timeout=config.TIMEOUT_SECONDS
+        )
+        latency_ms = (time.perf_counter() - t0) * 1000
     resp.raise_for_status()
     data = resp.json()
     content = (data["choices"][0]["message"].get("content") or "").strip()

@@ -29,7 +29,7 @@ _load_dotenv()
 # CONFIGURATION
 # ==========================================
 LM_STUDIO_URL = "http://localhost:1234/v1/chat/completions"
-MODEL_NAME = "qwen3-14b-mlx"
+MODEL_NAME = "qwen/qwen3-30b-a3b-2507"
 
 TIMEOUT_SECONDS = 200
 
