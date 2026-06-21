@@ -1,0 +1,12 @@
+# Generated loops, reports, logs, sandboxes
+output/
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# OS
+.DS_Store
