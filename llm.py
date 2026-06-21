@@ -94,10 +94,11 @@ def chat(
         config.LM_STUDIO_URL, json=payload, timeout=config.TIMEOUT_SECONDS
     )
     latency_ms = (time.perf_counter() - t0) * 1000
-    # 400 from LM Studio usually means prompt+max_tokens exceeded the KV cache budget.
-    # Retry once with a smaller output cap before giving up.
-    if resp.status_code == 400 and payload.get("max_tokens", 0) > 512:
-        payload["max_tokens"] = max(512, payload["max_tokens"] // 2)
+    # 400 from LM Studio means KV cache pressure (context + max_tokens exceeds budget).
+    # Sleep briefly to let the server recover, then retry with a halved output cap.
+    if resp.status_code == 400:
+        time.sleep(3)
+        payload["max_tokens"] = max(256, payload.get("max_tokens", 512) // 2)
         resp = requests.post(
             config.LM_STUDIO_URL, json=payload, timeout=config.TIMEOUT_SECONDS
         )
