@@ -108,8 +108,11 @@ def _work(spec: LoopSpec, state: dict, tools: dict, guard: Guardrails) -> str:
         f"- {name}: {TOOL_DOCS.get(name, '')}" for name in sorted(guard.allowlist)
     )
     recent = "\n".join(state["notes"][-3:]) or "(none yet)"
-    nudge = ("For any real-world fact (prices, hours, schedules, addresses), use "
-             "web_search first and include the source URL — do not invent it.\n"
+    nudge = ("CITE-OR-BLOCK: before writing ANY price/number, call web_search for it "
+             "first, then write the figure followed by the EXACT result URL you saw "
+             "(e.g. '$320/night [https://real-result-url]'). Never invent, guess, or "
+             "reuse an unrelated URL — the verifier rejects prices whose URL the loop "
+             "never actually retrieved.\n"
              if "web_search" in guard.allowlist else "")
     deliverable = state.get("deliverable") or "report.md"
     started = state.get("deliverable_started")
@@ -133,6 +136,8 @@ def _work(spec: LoopSpec, state: dict, tools: dict, guard: Guardrails) -> str:
         f"'Hotel Danieli, Venice — ~$320/night [source]', not 'mid-range hotel'.\n"
         f"- When money is involved, include a breakdown (flights, hotels, food, "
         f"entertainment) and a total, all in USD.\n"
+        f"- NEVER leave placeholder values ($XXX, $XX, TBD). Fill every budget cell "
+        f"with a real number computed from the specific prices you already cited.\n"
         f"- Do NOT create any other file. Only {deliverable}.\n"
         f"- {nudge}"
         f"\nRecent observations:\n{recent}\n\n"
@@ -175,7 +180,7 @@ def _gather_evidence(toolset: Toolset) -> str:
     """Assemble the concrete artifact evidence the verifier judges against."""
     written = []
     for c in toolset.calls:
-        if c["tool"] == "write_file" and c["ok"]:
+        if c["tool"] in ("write_file", "append_file") and c["ok"]:
             p = toolset._arg(c["args"], "path")
             if p and p not in written:
                 written.append(p)
@@ -190,6 +195,40 @@ def _gather_evidence(toolset: Toolset) -> str:
     return "\n".join(parts)
 
 
+def _cite_or_block(state: dict, toolset: Toolset) -> tuple[str, str]:
+    """Cite-or-block: when web tools were available, every price/figure must be backed
+    by a real source URL the loop actually saw. Returns (verifier_rule, evidence) and
+    flags citations the worker invented (URLs never returned by web_search/fetch_url)."""
+    if not getattr(toolset, "allow_web", False):
+        return "", ""
+    # Read the deliverable and find the URLs it cites.
+    body = ""
+    deliv = state.get("deliverable")
+    if deliv:
+        try:
+            body = (toolset.write_dir / deliv).read_text(errors="replace")
+        except Exception:
+            body = ""
+    cited = set(re.findall(r"https?://[^\s)\]>\"']+", body))
+    real = toolset.seen_urls
+    fabricated = sorted(u for u in cited if u not in real)
+    has_prices = bool(re.search(r"[$€£]\s?\d", body))
+    rule = (
+        "CITE-OR-BLOCK: web search was available, so every price/cost/number MUST be "
+        "followed by a real source URL that the loop actually retrieved. BLOCK if any "
+        "price lacks a citation, or cites a URL in the FABRICATED list below (a URL the "
+        "loop never actually fetched). "
+    )
+    ev = (
+        f"\nCITATION CHECK:\n"
+        f"- prices present in report: {has_prices}\n"
+        f"- URLs the loop actually retrieved (REAL): {sorted(real)[:12] or 'NONE'}\n"
+        f"- URLs cited in the report: {sorted(cited)[:12] or 'NONE'}\n"
+        f"- FABRICATED citations (cited but never retrieved): {fabricated[:12] or 'NONE'}\n"
+    )
+    return rule, ev
+
+
 @logs.context(phase="loop", component="verifier")
 def _verify(spec: LoopSpec, state: dict, toolset: Toolset) -> "Verdict":
     """Adversarial sub-agent: hard pass/block on whether the criterion is truly met.
@@ -198,10 +237,12 @@ def _verify(spec: LoopSpec, state: dict, toolset: Toolset) -> "Verdict":
     (never the worker's reasoning), and must justify a pass with checked evidence.
     """
     evidence = _gather_evidence(toolset)
+    cite_rule, cite_evidence = _cite_or_block(state, toolset)
     system = (
         _sys(spec, "verifier")
         + "\n\nYou are an adversarial verifier. Assume the work is INCOMPLETE until the "
         "evidence proves otherwise. Judge the artifact, not effort or intentions. "
+        + cite_rule +
         "Respond with JSON only: "
         '{"passed": bool, "score": 0-10, "blocking_issues": [".."], '
         '"evidence_checked": [".."], "reasoning": ".."}. '
@@ -213,7 +254,7 @@ def _verify(spec: LoopSpec, state: dict, toolset: Toolset) -> "Verdict":
         f"Success criterion (the contract): {state.get('success_criteria') or '(none stated)'}\n"
         f"Plan steps: {state['plan']}\n"
         f"Steps the worker marked done: {state['done']}\n\n"
-        f"EVIDENCE:\n{evidence}\n\n"
+        f"EVIDENCE:\n{evidence}\n{cite_evidence}\n"
         "Is the deliverable present AND does its content satisfy every part of the "
         "success criterion? JSON only."
     )

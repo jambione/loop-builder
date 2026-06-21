@@ -68,6 +68,7 @@ class Toolset:
         self.finished = False
         self.summary = ""
         self.calls: list[dict] = []   # audit trail of every tool invocation
+        self.seen_urls: set[str] = set()   # URLs actually returned by web tools
 
     # --- helpers --------------------------------------------------------------
     def _truncate(self, s: str) -> str:
@@ -284,6 +285,8 @@ class Toolset:
             return "(no results)"
         lines = []
         for i, r in enumerate(results, 1):
+            if r["url"]:
+                self.seen_urls.add(r["url"])      # record real URLs for cite-or-block
             lines.append(f"{i}. {r['title']}\n   {r['url']}\n   {r['snippet']}")
         return self._truncate("\n".join(lines))
 
@@ -337,6 +340,7 @@ class Toolset:
             r.raise_for_status()
         except Exception as e:
             return f"ERROR: fetch failed ({type(e).__name__}: {str(e)[:80]})"
+        self.seen_urls.add(url)                    # record for cite-or-block
         text = _strip_html(r.text)
         head = self._truncate(text) if len(text) <= config.WEB_FETCH_MAX_CHARS else \
             text[:config.WEB_FETCH_MAX_CHARS] + f" …[+{len(text)-config.WEB_FETCH_MAX_CHARS} chars]"
