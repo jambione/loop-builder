@@ -59,10 +59,12 @@ def main() -> int:
     allow_write = "--allow-write" in args
     allow_git = "--allow-git" in args
     allow_pr = "--allow-pr" in args
-    args = [a for a in args if a not in ("--allow-write", "--allow-git", "--allow-pr")]
+    allow_web = "--allow-web" in args
+    args = [a for a in args
+            if a not in ("--allow-write", "--allow-git", "--allow-pr", "--allow-web")]
     if not args:
         print("usage: python run_loop.py output/<slug> [--workdir /path/repo] "
-              "[--allow-write [--write-scope DIR]] [--allow-git] [--allow-pr]")
+              "[--allow-write [--write-scope DIR]] [--allow-git] [--allow-pr] [--allow-web]")
         return 2
     spec, base = load_spec(args[0])
 
@@ -83,6 +85,8 @@ def main() -> int:
         caps.append("git")
     if allow_pr:
         caps.append("PR/push")
+    if allow_web:
+        caps.append("web")
     print(f"\n=== Running built loop ===\n  topic: {spec.topic}")
     print(f"  components: {', '.join(spec.components)}")
     print(f"  read: {workdir}  ·  write: {write_target}")
@@ -95,6 +99,7 @@ def main() -> int:
         write_scope=write_scope,
         allow_git=allow_git,
         allow_pr=allow_pr,
+        allow_web=allow_web,
     )
     logs.event(f"run started (workdir={workdir}, caps={caps or 'none'})")
     state = smoke_test(spec, toolset)

@@ -12,9 +12,17 @@ gates what each tool is allowed to DO.
 """
 from __future__ import annotations
 
+import html as _html
+import os
+import re
 import shlex
 import subprocess
+import urllib.parse
 from pathlib import Path
+
+import requests
+
+import config
 
 # Commands the worker may run. Read-only / inspection oriented.
 SHELL_ALLOW = {
@@ -41,11 +49,13 @@ class Toolset:
         write_scope: str | None = None,   # confine repo writes to this subdir (e.g. "src")
         allow_git: bool = False,          # Gate 2: git add/commit/branch + edit history
         allow_pr: bool = False,           # Gate 2b: push + `gh pr create` (outward-facing)
+        allow_web: bool = False,          # Gate 3: web_search + fetch_url (live data)
     ) -> None:
         self.workdir = Path(workdir).resolve()
         self.allow_repo_write = allow_repo_write
         self.allow_git = allow_git or allow_pr
         self.allow_pr = allow_pr
+        self.allow_web = allow_web
         # Where writes land. Default: a sandbox under the workdir. Gate 1: the repo
         # itself (optionally scoped to a subdir), which becomes the write blast radius.
         if allow_repo_write:
@@ -80,6 +90,8 @@ class Toolset:
         "path": ["path", "file", "filename", "filepath", "file_path"],
         "content": ["content", "text", "body", "data"],
         "summary": ["summary", "text", "result", "message"],
+        "query": ["query", "q", "search", "term", "cmd", "text"],
+        "url": ["url", "link", "href", "u", "address"],
     }
 
     @classmethod
@@ -251,6 +263,85 @@ class Toolset:
         self.summary = self._arg(args, "summary")
         return "finished"
 
+    # --- Gate 3: live web data (read-only, only present when --allow-web) ------
+    def web_search(self, args) -> str:
+        """Search the web for live facts. Backend: Tavily/Brave if a key is set in the
+        environment, else keyless DuckDuckGo. Returns ranked title/url/snippet results."""
+        query = self._arg(args, "query")
+        if not query:
+            return "ERROR: web_search needs a query"
+        n = config.WEB_MAX_RESULTS
+        try:
+            if os.getenv("TAVILY_API_KEY"):
+                results = self._search_tavily(query, n)
+            elif os.getenv("BRAVE_API_KEY"):
+                results = self._search_brave(query, n)
+            else:
+                results = self._search_ddg(query, n)
+        except Exception as e:
+            return f"ERROR: search failed ({type(e).__name__}: {str(e)[:80]})"
+        if not results:
+            return "(no results)"
+        lines = []
+        for i, r in enumerate(results, 1):
+            lines.append(f"{i}. {r['title']}\n   {r['url']}\n   {r['snippet']}")
+        return self._truncate("\n".join(lines))
+
+    def _search_tavily(self, query: str, n: int) -> list[dict]:
+        r = requests.post("https://api.tavily.com/search", timeout=config.WEB_TIMEOUT,
+                          json={"api_key": os.environ["TAVILY_API_KEY"], "query": query,
+                                "max_results": n})
+        r.raise_for_status()
+        return [{"title": x.get("title", ""), "url": x.get("url", ""),
+                 "snippet": (x.get("content", "") or "")[:300]}
+                for x in r.json().get("results", [])[:n]]
+
+    def _search_brave(self, query: str, n: int) -> list[dict]:
+        r = requests.get("https://api.search.brave.com/res/v1/web/search",
+                         params={"q": query, "count": n}, timeout=config.WEB_TIMEOUT,
+                         headers={"X-Subscription-Token": os.environ["BRAVE_API_KEY"],
+                                  "Accept": "application/json"})
+        r.raise_for_status()
+        return [{"title": x.get("title", ""), "url": x.get("url", ""),
+                 "snippet": (x.get("description", "") or "")[:300]}
+                for x in r.json().get("web", {}).get("results", [])[:n]]
+
+    def _search_ddg(self, query: str, n: int) -> list[dict]:
+        r = requests.post("https://html.duckduckgo.com/html/", data={"q": query},
+                          timeout=config.WEB_TIMEOUT,
+                          headers={"User-Agent": "Mozilla/5.0 (loop-builder)"})
+        r.raise_for_status()
+        out: list[dict] = []
+        # Each result: an anchor with class result__a (href is a /l/?uddg= redirect),
+        # followed by a result__snippet anchor.
+        blocks = re.findall(
+            r'result__a[^>]*href="(.*?)".*?>(.*?)</a>.*?result__snippet[^>]*>(.*?)</a>',
+            r.text, re.DOTALL)
+        for href, title, snippet in blocks[:n]:
+            m = re.search(r"uddg=([^&]+)", href)
+            url = urllib.parse.unquote(m.group(1)) if m else href
+            out.append({"title": _strip_html(title), "url": url,
+                        "snippet": _strip_html(snippet)})
+        return out
+
+    def fetch_url(self, args) -> str:
+        """Fetch a web page and return its readable text (for prices, hours, details)."""
+        url = self._arg(args, "url")
+        if not url:
+            return "ERROR: fetch_url needs a url"
+        if not url.startswith(("http://", "https://")):
+            url = "https://" + url
+        try:
+            r = requests.get(url, timeout=config.WEB_TIMEOUT,
+                             headers={"User-Agent": "Mozilla/5.0 (loop-builder)"})
+            r.raise_for_status()
+        except Exception as e:
+            return f"ERROR: fetch failed ({type(e).__name__}: {str(e)[:80]})"
+        text = _strip_html(r.text)
+        head = self._truncate(text) if len(text) <= config.WEB_FETCH_MAX_CHARS else \
+            text[:config.WEB_FETCH_MAX_CHARS] + f" …[+{len(text)-config.WEB_FETCH_MAX_CHARS} chars]"
+        return f"[fetched {url}]\n{head}"
+
     # --- registry -------------------------------------------------------------
     def registry(self) -> dict:
         reg = {
@@ -268,6 +359,9 @@ class Toolset:
             reg["git_commit"] = self.git_commit
         if self.allow_pr:
             reg["open_pr"] = self.open_pr
+        if self.allow_web:
+            reg["web_search"] = self.web_search
+            reg["fetch_url"] = self.fetch_url
 
         # wrap to record an audit trail for logs/reports
         def _wrap(name, fn):
@@ -288,6 +382,8 @@ class Toolset:
             caps |= {"new_branch", "git_commit"}
         if self.allow_pr:
             caps |= {"open_pr"}
+        if self.allow_web:
+            caps |= {"web_search", "fetch_url"}
         return caps
 
 
@@ -304,4 +400,14 @@ TOOL_DOCS = {
     "new_branch": 'create and switch to a git branch. args: a branch name string.',
     "git_commit": 'stage all changes and commit. args: a commit message string.',
     "open_pr": 'push the branch and open a GitHub PR. args: {"title":.., "body":..}.',
+    "web_search": 'search the web for live facts (prices, hours, addresses). args: a query string. Returns title/url/snippet results.',
+    "fetch_url": 'fetch a web page\'s text for details. args: a url string (from web_search results).',
 }
+
+
+def _strip_html(s: str) -> str:
+    """Crude HTML -> readable text: drop script/style, tags, and collapse whitespace."""
+    s = re.sub(r"(?is)<(script|style|head|nav|footer)[^>]*>.*?</\1>", " ", s)
+    s = re.sub(r"(?s)<[^>]+>", " ", s)
+    s = _html.unescape(s)
+    return re.sub(r"\s+", " ", s).strip()

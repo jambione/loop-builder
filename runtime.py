@@ -12,11 +12,13 @@ pointed at a target repo to run a topic for real.
 """
 from __future__ import annotations
 
+import re
 from typing import Any
 
 import config
 import llm
 import logs
+import schemas
 from schemas import LoopSpec, Plan, Verdict, parse_json
 from tools import TOOL_DOCS, Toolset
 
@@ -101,19 +103,19 @@ def _work(spec: LoopSpec, state: dict, tools: dict, guard: Guardrails) -> str:
         f"- {name}: {TOOL_DOCS.get(name, '')}" for name in sorted(guard.allowlist)
     )
     recent = "\n".join(state["notes"][-3:]) or "(none yet)"
+    nudge = ("\nFor any real-world fact (prices, hours, schedules, addresses), use "
+             "web_search first and cite the source URL — do not invent it.\n"
+             if "web_search" in guard.allowlist else "")
     raw = llm.system_user(
         _sys(spec, "worker"),
         f"Topic: {spec.topic}\nCurrent step: {next_step}\n\n"
-        f"Tools you may call (allowlist):\n{tool_help}\n\n"
+        f"Tools you may call (allowlist):\n{tool_help}\n{nudge}\n"
         f"Recent observations:\n{recent}\n\n"
         'Take ONE action. Respond with JSON only: '
         '{"thought": "..", "tool": "<one tool name>", "args": <string or object>}.',
         temperature=comp.temperature,
     )
-    try:
-        action = parse_json(raw, _WorkerAction)
-    except Exception:
-        action = _WorkerAction(thought="(unparsed)", tool="run_shell", args="git status")
+    action = _parse_action(raw, set(guard.allowlist))
 
     ok, msg = guard.check_tool(action.tool)
     if not ok:
@@ -122,7 +124,10 @@ def _work(spec: LoopSpec, state: dict, tools: dict, guard: Guardrails) -> str:
 
     obs = tools[action.tool](action.args)
     state["notes"].append(f"[{action.tool}] {str(obs)[:200]}")
-    state["done"].append(next_step)
+    # Only count the step done if the tool actually succeeded — don't burn the plan
+    # on errored/blocked calls; let the worker retry the same step.
+    if not str(obs).startswith(("ERROR", "BLOCKED")):
+        state["done"].append(next_step)
     return obs
 
 
@@ -202,6 +207,45 @@ class _WorkerAction(BaseModel):
     thought: str = ""
     tool: str = "run_shell"
     args: Any = ""
+
+
+def _parse_action(raw: str, allowlist: set[str]) -> _WorkerAction:
+    """Parse a worker action from either plain {thought,tool,args} JSON or gpt-oss
+    'harmony' tool-call markup, e.g.:
+
+        <|channel|>commentary to=write_file <|constrain|>json<|message|>{"path":..}
+
+    The harmony form names the tool with `to=<name>` and puts the *args* (not an
+    envelope) in the message body — earlier this was misread as an empty run_shell.
+    """
+    import json
+    # 1. Harmony tool-call: `to=<tool>` ... `<|message|>{args}`
+    m = re.search(r"to=([A-Za-z_][\w.]*)", raw)
+    if m:
+        tool = m.group(1).split(".")[-1]
+        body = raw.split("<|message|>", 1)[1] if "<|message|>" in raw else raw
+        body = body.split("<|", 1)[0].strip()        # drop any trailing harmony tokens
+        try:
+            args: Any = json.loads(schemas._extract_json_blob(body))
+        except Exception:
+            args = body
+        if tool in allowlist:
+            return _WorkerAction(thought="", tool=tool, args=args)
+    # 2. JSON object: an explicit {tool, args} envelope, or bare args we can infer.
+    try:
+        blob = json.loads(schemas._extract_json_blob(raw))
+    except Exception:
+        blob = None
+    if isinstance(blob, dict):
+        if blob.get("tool"):
+            return _WorkerAction(thought=str(blob.get("thought", "")),
+                                 tool=str(blob["tool"]),
+                                 args=blob.get("args", blob))
+        if "content" in blob and "path" in blob:
+            return _WorkerAction(tool="write_file", args=blob)
+        if "query" in blob and "web_search" in allowlist:
+            return _WorkerAction(tool="web_search", args=blob)
+    return _WorkerAction(thought="(unparsed)", tool="list_dir", args=".")
 
 
 def smoke_test(spec: LoopSpec, toolset: Toolset | None = None) -> dict:
