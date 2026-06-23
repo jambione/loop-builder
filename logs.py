@@ -108,7 +108,7 @@ class LoopLogger:
             f"elapsed: {elapsed:.0f}s · budget: {cost} · events: {self.seq}\n"
             f"updated: {_now()}\n"
         )
-        self.status_path.write_text(body)
+        self.status_path.write_text(body, encoding="utf-8")
 
     def llm(self, messages, response, prompt_tokens, completion_tokens, latency_ms):
         user_msg = next(
@@ -155,6 +155,26 @@ class LoopLogger:
             "wall_s": round(time.perf_counter() - self.started_perf, 1),
         }
 
+    def harvest(self) -> dict:
+        """Structured build summary for the knowledgebase: per-component score / iters /
+        passed (from `component_done` metrics) joined with token cost (from the per-call
+        aggregate), plus build totals. Pure read of already-recorded events — no new
+        measurement. Mirrors what `_write_report_md` renders, but as data."""
+        comp_done = {e["component"]: e for e in self.events if e["kind"] == "component_done"}
+        comp_agg = self._aggregate("component")
+        components: dict[str, dict] = {}
+        for c in sorted(set(comp_done) | set(comp_agg)):
+            d = comp_done.get(c, {})
+            a = comp_agg.get(c, {"calls": 0, "tokens": 0})
+            components[c] = {
+                "score": d.get("score"),
+                "iterations": d.get("iterations"),
+                "passed": bool(d.get("passed")),
+                "calls": a["calls"],
+                "tokens": a["tokens"],
+            }
+        return {"topic": self.topic, "components": components, "totals": self._totals()}
+
     def _write_detailed_md(self) -> None:
         lines = [
             f"# Detailed log · {self.label} · {self.topic}",
@@ -180,7 +200,8 @@ class LoopLogger:
             else:
                 extra = {k: v for k, v in e.items() if k not in ("seq", "ts", "kind")}
                 lines.append(f"- `#{e['seq']}` **{e['kind']}** · {json.dumps(extra)}")
-        (self.logs_dir / f"{self.label}-detailed.md").write_text("\n".join(lines) + "\n")
+        (self.logs_dir / f"{self.label}-detailed.md").write_text(
+            "\n".join(lines) + "\n", encoding="utf-8")
 
     def _write_report_md(self, status: str, budget_summary: str, notes: str = "") -> None:
         t = self._totals()
@@ -213,16 +234,19 @@ class LoopLogger:
         comps = sorted(set(comp_done) | set(comp_agg))
         if comps:
             lines += ["", "## By component", "",
-                      "| component | score | iters | passed | calls | tokens |",
-                      "|---|--:|--:|:--:|--:|--:|"]
+                      "| component | score | iters | passed | calls | tokens | tok/accept |",
+                      "|---|--:|--:|:--:|--:|--:|--:|"]
             for c in comps:
                 d = comp_done.get(c, {})
                 a = comp_agg.get(c, {"calls": 0, "tokens": 0})
                 score = d.get("score", "—")
                 iters = d.get("iterations", "—")
                 passed = "✅" if d.get("passed") else ("⚠️" if d else "—")
+                # cost-per-accepted-change: the token cost only counts if the piece
+                # actually passed; an unaccepted component's tokens bought nothing.
+                accept = f"{a['tokens']:,}" if d.get("passed") else "—"
                 lines.append(f"| {c} | {score} | {iters} | {passed} | "
-                             f"{a['calls']} | {a['tokens']:,} |")
+                             f"{a['calls']} | {a['tokens']:,} | {accept} |")
 
         # Smoke / outer-loop results
         smoke = [e for e in self.events if e["kind"] == "smoke_result"]
@@ -250,7 +274,8 @@ class LoopLogger:
                 lines.append(f"- {e['ts']} · {e.get('message','')}")
 
         lines.append("")
-        (self.dir / f"report-{self.label}.md").write_text("\n".join(lines))
+        (self.dir / f"report-{self.label}.md").write_text(
+            "\n".join(lines), encoding="utf-8")
 
     def close(self, status: str = "complete", budget_summary: str = "", notes: str = "") -> dict:
         self._write_detailed_md()

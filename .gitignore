@@ -1,6 +1,12 @@
 # Generated loops, reports, logs, sandboxes
 output/
 
+# Live learning knowledgebase — accumulated runtime data (reset by deleting it)
+knowledge_base/
+
+# Scratch logs
+*.log
+
 # Python
 __pycache__/
 *.py[cod]

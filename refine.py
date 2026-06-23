@@ -14,9 +14,25 @@ from components import ComponentRole
 from schemas import ComponentSpec, Critique, parse_json
 
 
-def _generate(role: ComponentRole, topic: str, feedback: str = "") -> str:
+def _generate(role: ComponentRole, topic: str, feedback: str = "",
+              seed_prompt: str = "", lessons: list[str] | None = None) -> str:
     rubric = "\n".join(f"- {c}" for c in role.rubric)
     fb = f"\n\nA previous attempt fell short. Apply these fixes:\n{feedback}" if feedback else ""
+    # Warm-start: a strong prior version of this component and lessons from past builds,
+    # surfaced by the knowledgebase. Adapting a known-good prompt typically converges in
+    # fewer refinement passes than writing from a cold start. Both are char-budgeted
+    # upstream (knowledge.retrieve) so this stays a token win, not prompt bloat.
+    prior = ""
+    if seed_prompt:
+        prior += (
+            "\n\nA strong prior version of this component (from a past build) is below. "
+            "Adapt it to THIS topic and satisfy every rubric item — improve it, do not "
+            f"copy it verbatim:\n\"\"\"\n{seed_prompt}\n\"\"\""
+        )
+    if lessons:
+        prior += "\n\nLessons from past builds for this component:\n" + "\n".join(
+            f"- {l}" for l in lessons
+        )
     system = (
         "You are a prompt engineer. Your output is a SYSTEM PROMPT (operating "
         "instructions) for one component of an agentic loop — NOT the result of that "
@@ -34,7 +50,7 @@ def _generate(role: ComponentRole, topic: str, feedback: str = "") -> str:
         f"  It runs: {role.cadence}\n"
         f"  Tools it may use: {role.default_tools or 'none'}\n\n"
         f"The instructions you write must make the component satisfy every rubric item:\n"
-        f"{rubric}{fb}\n\n"
+        f"{rubric}{fb}{prior}\n\n"
         "Remember: write INSTRUCTIONS for the component, not an answer to the task. "
         "Begin with 'You are'."
     )
@@ -65,18 +81,30 @@ def _critique(role: ComponentRole, topic: str, prompt: str) -> Critique:
     return parse_json(raw, Critique)
 
 
-def refine_component(role: ComponentRole, topic: str, memory, seed_feedback: str = "") -> tuple[ComponentSpec, Critique, int]:
-    """Run the inner refinement loop for one component."""
+def refine_component(role: ComponentRole, topic: str, memory, seed_feedback: str = "",
+                     seed_prompt: str = "", lessons: list[str] | None = None) -> tuple[ComponentSpec, Critique, int]:
+    """Run the inner refinement loop for one component.
+
+    `seed_prompt` / `lessons` are warm-start material from the knowledgebase, applied only
+    to the FIRST generation; once the critic gives feedback, that drives subsequent passes.
+    """
     best_spec: ComponentSpec | None = None
     best_crit: Critique | None = None
     feedback = seed_feedback
+    if seed_prompt or lessons:
+        memory.event(
+            f"{role.name}: warm-started from knowledgebase "
+            f"({'prior prompt' if seed_prompt else 'no prior'}, {len(lessons or [])} lesson(s))"
+        )
 
     iters = 0
     for i in range(1, config.INNER_MAX_ITERS + 1):
         iters = i
+        # Warm-start only seeds the first pass; after that the critic's feedback leads.
+        warm = (seed_prompt, lessons) if i == 1 else ("", None)
         with logs.context(phase="refine", component=role.name, iteration=i):
             with logs.context(step="generate"):
-                prompt = _generate(role, topic, feedback)
+                prompt = _generate(role, topic, feedback, seed_prompt=warm[0], lessons=warm[1])
             with logs.context(step="critique"):
                 crit = _critique(role, topic, prompt)
         spec = ComponentSpec(

@@ -58,7 +58,7 @@ class Memory:
         }
         if extra:
             data.update(extra)
-        self.state_json.write_text(json.dumps(data, indent=2))
+        self.state_json.write_text(json.dumps(data, indent=2), encoding="utf-8")
 
     def write_handoff(self, status: str, budget_summary: str, notes: str = "") -> None:
         lines = [
@@ -80,7 +80,7 @@ class Memory:
         lines += ["", "## Build log"]
         lines += [f"- {e}" for e in self.log]
         lines += [""]
-        self.state_md.write_text("\n".join(lines))
+        self.state_md.write_text("\n".join(lines), encoding="utf-8")
 
     def persist(self, status: str, budget_summary: str, notes: str = "") -> None:
         self.save_json()

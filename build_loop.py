@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import sys
 
+import providers
 from builder import build
 
 
@@ -19,7 +20,8 @@ def main() -> int:
         return 2
     topic = " ".join(sys.argv[1:]).strip()
 
-    print(f"\n=== Loop Builder: building a loop for ===\n  {topic}\n")
+    print(f"\n=== Loop Builder: building a loop for ===\n  {topic}")
+    print(f"  backend: {providers.describe()}\n")
     result = build(topic)
     print(
         f"\n=== {result['status']} ===\n"

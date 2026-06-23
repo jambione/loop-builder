@@ -13,6 +13,7 @@ keeps improving itself until it is good enough or it hits a hard stop.
 from __future__ import annotations
 
 import config
+import knowledge
 import llm
 import logs
 from assemble import assemble, write_spec
@@ -55,6 +56,7 @@ def build(topic: str) -> dict:
     logs.current = LoopLogger(mem.dir, label="build", topic=topic)
     mem.event(f"starting build for: {topic}")
     specs: dict[str, ComponentSpec] = {}
+    crits: dict[str, object] = {}     # best critique per component, for the knowledgebase
     skill_name, skill_md = "", ""
     status = "in progress"
     notes = ""
@@ -62,8 +64,18 @@ def build(topic: str) -> dict:
     try:
         # --- 1. inner loops: build every component ---------------------------
         for name in ORDER:
-            spec, crit, iters = refine_component(ROLE_BY_NAME[name], topic, mem)
+            # Surface prior knowledge for this role (mechanical, char-budgeted, no LLM).
+            kb = knowledge.retrieve(name, topic)
+            if kb["injected_chars"]:
+                logs.metric("warm_start", component=name,
+                            injected_chars=kb["injected_chars"],
+                            lessons=len(kb["lessons"]), seeded=bool(kb["seed_prompt"]))
+            spec, crit, iters = refine_component(
+                ROLE_BY_NAME[name], topic, mem,
+                seed_prompt=kb["seed_prompt"], lessons=kb["lessons"],
+            )
             specs[name] = spec
+            crits[name] = crit
 
         # --- 1b. build the Skill (project knowledge), same loop discipline ---
         skill_name, skill_md, _, _ = build_skill(topic, mem)
@@ -96,10 +108,11 @@ def build(topic: str) -> dict:
             weak = run_crit.weakest_component
             feedback = "\n".join(f"- {f}" for f in run_crit.actionable_fixes) or run_crit.reasoning
             mem.event(f"re-refining weakest component: {weak}")
-            new_spec, _, _ = refine_component(
+            new_spec, new_crit, _ = refine_component(
                 ROLE_BY_NAME[weak], topic, mem, seed_feedback=feedback
             )
             specs[weak] = new_spec
+            crits[weak] = new_crit
 
         # final write
         write_spec(assemble(topic, specs, skill_name=skill_name, skill=skill_md), mem.dir)
@@ -119,6 +132,18 @@ def build(topic: str) -> dict:
 
     mem.persist(status, llm.budget.summary(), notes)
     mem.event(f"done — {status} — {llm.budget.summary()}")
+
+    # Mission close: record what was learned into the live knowledgebase so the next
+    # build starts warm. Runs on every exit path (incl. budget halt) and never breaks a
+    # build — partial specs/crits are captured as-is.
+    try:
+        harvest = logs.current.harvest() if logs.current is not None else None
+        row = knowledge.capture(topic, harvest, specs, crits, status)
+        mem.event(f"knowledgebase updated — tokens/build {row['tokens_per_build']:,}, "
+                  f"tokens/accepted-component {row['tokens_per_accepted_component']}")
+    except Exception as e:  # KB is a learning aid, not a critical path
+        mem.event(f"knowledgebase capture skipped: {e}")
+
     reports = {}
     if logs.current is not None:
         reports = logs.current.close(status, llm.budget.summary(), notes)

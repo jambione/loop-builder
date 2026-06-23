@@ -133,6 +133,48 @@ into the planner / worker / critic** system prompts so intent compounds.
 
 The Skill shows up in build reports as its own row (`component: skill`) with a score.
 
+## Live learning knowledgebase — builds that get cheaper over time
+
+Every build is a *mission*: at close it writes what it learned into a persistent
+`knowledge_base/`, and at the start of the next build the relevant lessons are surfaced
+again so the builder doesn't start cold. "The agent forgets, the file does not" — applied
+one level up, to the builder itself (`knowledge.py`). Modeled on the institutional-memory
+pattern from [jambione/team-building](https://github.com/jambione/team-building).
+
+Three tiers:
+
+- `knowledge_base/sessions/<ts>-<slug>.md` — a readable **journal** per build: status,
+  per-component scores and token cost, total tokens, tokens-per-accepted-component.
+- `knowledge_base/lessons/<role>.{jsonl,md}` — rolling **distilled lessons** per component
+  role, plus the *winning prompt* for each role that passed. The `.md` is human-readable;
+  the `.jsonl` is the retrieval source.
+- `knowledge_base/builds.jsonl` — the **metrics ledger**: `tokens_per_build` and
+  `tokens_per_accepted_component` per build — the baseline that proves the net token effect.
+
+**How it feeds back (the self-improvement):** before refining each component, the builder
+calls `knowledge.retrieve(role, topic)` and warm-starts the inner loop from the best prior
+prompt + the most relevant lessons. Adapting a known-good prompt typically converges in
+fewer refinement passes than a cold start, and each pass is a generate + a critique call —
+so fewer passes is the token win.
+
+**Why it's a token-efficiency tool and not a token sink:** retrieval is **mechanical**
+(keyword + role match — *zero* added LLM calls), and what gets injected back into a prompt
+is **relevance-ranked and char-budgeted** (`LESSON_CHAR_BUDGET` / `SEED_CHAR_BUDGET` in
+`knowledge.py`). The KB can only earn its keep by cutting iterations, not by bloating
+prompts — and `builds.jsonl` is where you confirm it did.
+
+See the across-builds trend (tokens/build, tokens-per-accepted-component, lessons by role):
+
+```bash
+python knowledge.py
+```
+
+On a fresh checkout the KB is empty and the first build behaves exactly as before; delete
+`knowledge_base/` at any time to reset to a cold start.
+
+The `report-build.md` per-component table also carries a **tok/accept** column — the token
+cost that only counts if the component actually passed (cost *per accepted change*).
+
 ## Logs & reports
 
 Every build and every run produces two levels of output (`logs.py`):
@@ -155,17 +197,40 @@ Every `llm.chat` call is captured automatically; callers attach attribution with
 `logs.context(phase=..., component=..., iteration=...)`. When no logger is active the
 logging helpers are safe no-ops.
 
-## Config
+## LLM backend (modular — not always LM Studio)
 
-LM Studio connection and all caps live in `config.py` (default model
-`gpt-oss-20b-turboquant-mlx` at `localhost:1234`). `reasoning_effort=low` trims the
-gpt-oss reasoning channel so completions don't get eaten before content is emitted.
+The model is pluggable; the whole builder calls `llm.chat`, and only `providers.py` knows
+which backend answers. Pick one with the `LLM_PROVIDER` env var:
+
+| `LLM_PROVIDER` | backend | needs | default model |
+|---|---|---|---|
+| `lmstudio` (default) | LM Studio, OpenAI-compatible local server | LM Studio running on `:1234` | `qwen/qwen3-30b-a3b-2507` |
+| `ollama` | Ollama's OpenAI-compatible endpoint | `ollama serve` on `:11434` | `llama3.1` |
+| `github` | GitHub Models (hosted, OpenAI-compatible) | `GITHUB_TOKEN` with `models: read` | `openai/gpt-4.1` |
+| `claude` | Claude Code CLI, headless (`claude -p --output-format json`) | `claude` on PATH (or `CLAUDE_BIN`) | `sonnet` |
+
+Override per run without editing code: `LLM_MODEL`, `LLM_BASE_URL`, `LLM_API_KEY`
+(and `CLAUDE_BIN` for the Claude CLI). The startup banner prints the active backend.
+
+```bash
+LLM_PROVIDER=ollama LLM_MODEL=qwen2.5-coder python build_loop.py "build a CI triage agent"
+LLM_PROVIDER=github python build_loop.py "build a CI triage agent"          # GITHUB_TOKEN set
+LLM_PROVIDER=claude  LLM_MODEL=opus python build_loop.py "build a CI triage agent"
+```
+
+All three HTTP backends speak the OpenAI `/chat/completions` shape, so they share one
+provider (`OpenAICompatProvider`); the Claude CLI is a subprocess provider. The Budget
+guardrail meters every backend — real token usage when reported, else a char estimate.
+
+Caps/thresholds and sampling defaults also live in `config.py`. `reasoning_effort=low`
+trims the gpt-oss reasoning channel; for the Claude CLI it maps to `--effort`.
 
 ## Layout
 
 ```
-config.py      connection + caps/thresholds
-llm.py         LM Studio client + Budget guardrail
+config.py      provider presets + caps/thresholds
+providers.py   pluggable backends: OpenAI-compatible (LM Studio/Ollama/GitHub) + Claude CLI
+llm.py         backend-agnostic chat() + Budget guardrail
 schemas.py     Pydantic models + robust JSON parsing
 components.py  the 7 roles (incl. adversarial verifier) + the rubric each is graded against
 refine.py      INNER loop: build one component as well as it can be
@@ -175,6 +240,7 @@ tools.py       the Worker's real, safety-gated tools (shell/git, file I/O, tests
 skills.py      build the loop's Skill (SKILL.md project knowledge), same loop discipline
 builder.py     OUTER loop: build all 7 + skill -> smoke-test -> improve weakest
 memory.py      STATE.md + build_state.json
+knowledge.py   live learning knowledgebase: capture lessons at close, warm-start next build
 logs.py        logs & reports — detailed LLM logs, summary report, live status file
 build_loop.py  CLI: build a loop for a topic
 run_loop.py    CLI: run a loop (--allow-write / --allow-git / --allow-pr gates)

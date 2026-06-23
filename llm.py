@@ -1,17 +1,17 @@
-"""LM Studio chat client + a global Budget guardrail.
+"""Backend-agnostic chat client + a global Budget guardrail.
 
-The Budget is the cost-control half of "Guardrails": every call is metered, and
-once a hard ceiling is crossed the build halts gracefully instead of running off a
-cliff. Iteration caps (in config) are the other half.
+The model is pluggable (see `providers.py` / `config`): LM Studio, Ollama, GitHub Models,
+or the Claude CLI. This module owns only the cross-cutting concerns that wrap every call
+regardless of backend: the Budget (every call metered; once a hard ceiling is crossed the
+build halts gracefully instead of running off a cliff) and the logging hook.
 """
 from __future__ import annotations
 
 import time
 
-import requests
-
 import config
 import logs
+import providers
 
 
 class BudgetExceeded(Exception):
@@ -58,60 +58,26 @@ def chat(
     max_tokens: int = config.DEFAULT_MAX_TOKENS,
     reasoning_effort: str | None = None,
 ) -> str:
-    """Single chat completion against LM Studio. Meters the global budget.
+    """Single chat completion against the active backend. Meters the global budget.
 
     `reasoning_effort` overrides the global default for this call — the adversarial
     verifier uses "high" so it reasons harder than the maker that produced the work.
+    Backend-specific quirks (model flags, retries, request shape) live in providers.py.
     """
     budget.check()
 
-    # Thinking-capable Qwen3 models burn the token budget on hidden reasoning before any
-    # content — bad for fast, structured agentic calls. The /no_think token disables it
-    # per-turn. But the *Instruct* variants (e.g. ...-2507) have no thinking mode and
-    # treat /no_think as literal text, corrupting the prompt — so skip those.
-    _name = config.MODEL_NAME.lower()
-    _thinks = "qwen3" in _name and ("2507" not in _name or "thinking" in _name)
-    if _thinks:
-        messages = [dict(m) for m in messages]
-        for m in reversed(messages):
-            if m.get("role") == "user":
-                m["content"] = (m.get("content", "").rstrip() + " /no_think").strip()
-                break
-
-    payload = {
-        "model": config.MODEL_NAME,
-        "messages": messages,
-        "temperature": temperature,
-        "max_tokens": max_tokens,
-        "stream": False,
-    }
-    # reasoning_effort is gpt-oss-specific; only send it for those models so other
-    # models (Qwen, Mistral, …) aren't tripped up by an unknown parameter.
-    if "gpt-oss" in config.MODEL_NAME.lower():
-        payload["reasoning_effort"] = reasoning_effort or config.REASONING_EFFORT
     t0 = time.perf_counter()
-    resp = requests.post(
-        config.LM_STUDIO_URL, json=payload, timeout=config.TIMEOUT_SECONDS
+    result = providers.get_provider().complete(
+        messages, temperature, max_tokens, reasoning_effort
     )
     latency_ms = (time.perf_counter() - t0) * 1000
-    # 400 from LM Studio means KV cache pressure (context + max_tokens exceeds budget).
-    # Sleep briefly to let the server recover, then retry with a halved output cap.
-    if resp.status_code == 400:
-        time.sleep(3)
-        payload["max_tokens"] = max(256, payload.get("max_tokens", 512) // 2)
-        resp = requests.post(
-            config.LM_STUDIO_URL, json=payload, timeout=config.TIMEOUT_SECONDS
-        )
-        latency_ms = (time.perf_counter() - t0) * 1000
-    resp.raise_for_status()
-    data = resp.json()
-    content = (data["choices"][0]["message"].get("content") or "").strip()
+    content = result.content
 
-    # Prefer the server's real token accounting; fall back to a char estimate.
-    usage = data.get("usage") or {}
-    if "prompt_tokens" in usage or "completion_tokens" in usage:
-        ptok = usage.get("prompt_tokens", 0)
-        ctok = usage.get("completion_tokens", 0)
+    # Prefer the backend's real token accounting; fall back to a char estimate so the
+    # budget is metered even on backends that don't report usage.
+    if result.prompt_tokens is not None or result.completion_tokens is not None:
+        ptok = result.prompt_tokens or 0
+        ctok = result.completion_tokens or 0
         budget.record_tokens(ptok, ctok)
     else:
         prompt_chars = sum(len(m.get("content", "")) for m in messages)
